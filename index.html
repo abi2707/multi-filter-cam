@@ -1,0 +1,733 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>AR Filter Cam</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+html, body { width:100%; height:100%; overflow:hidden; background:#000; }
+canvas#c { position:fixed; inset:0; width:100%; height:100%; display:block; }
+video { display:none; }
+
+#boot {
+  position:fixed; inset:0; z-index:20;
+  display:flex; flex-direction:column; align-items:center; justify-content:center; gap:20px;
+  background:#000; font-family:-apple-system,sans-serif; color:#fff;
+}
+#boot h1 { font-size:28px; font-weight:700; letter-spacing:-0.5px; }
+#boot p  { font-size:13px; color:rgba(255,255,255,0.4); max-width:230px; text-align:center; line-height:1.8; }
+#boot ul { font-size:12px; color:rgba(255,255,255,0.35); text-align:left; line-height:2; list-style:none; }
+#boot ul li::before { content:'›  '; color:rgba(0,200,255,0.7); }
+#boot button {
+  margin-top:6px; padding:14px 42px;
+  border-radius:100px; background:#fff; color:#000;
+  font-size:15px; font-weight:700; border:none; cursor:pointer;
+}
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<video id="v" playsinline autoplay muted></video>
+
+<div id="boot">
+  <h1>AR Filter Cam</h1>
+  <p>Use your hand to paint filter zones directly on the live camera</p>
+  <ul>
+    <li>Pinch + drag to draw a filter zone</li>
+    <li>Each zone gets a random filter</li>
+    <li>Pinch a zone to move it</li>
+    <li>Hover the × to delete</li>
+  </ul>
+  <button onclick="startApp()">Allow Camera</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+<script>
+'use strict';
+
+// ─── Config ────────────────────────────────────────────────────────────────────
+const PINCH_THRESH  = 0.07;
+const DWELL_SELECT  = 900;
+const DWELL_DELETE  = 700;
+const MIN_BOX_SIZE  = 60;
+
+const HAND_CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [0,9],[9,10],[10,11],[11,12],
+  [0,13],[13,14],[14,15],[15,16],
+  [0,17],[17,18],[18,19],[19,20],
+  [5,9],[9,13],[13,17],
+];
+const TIPS = new Set([4,8,12,16,20]);
+
+const FILTERS = [
+  { id:'original',  label:'Original',  accent:'#ffffff' },
+  { id:'cyberpunk', label:'Cyber',     accent:'#00f5ff' },
+  { id:'vaporwave', label:'Vapor',     accent:'#ff6ef7' },
+  { id:'noir',      label:'Noir',      accent:'#cccccc' },
+  { id:'retro',     label:'Retro VHS', accent:'#ff9944' },
+  { id:'sketch',    label:'Sketch',    accent:'#e8e8e8' },
+  { id:'matrix',    label:'Matrix',    accent:'#00ff44' },
+  { id:'sepia',     label:'Sepia',     accent:'#c8a060' },
+  { id:'glitch',    label:'Glitch',    accent:'#ff2255' },
+  { id:'thermal',   label:'Thermal',   accent:'#ff6600' },
+  { id:'pixelate',  label:'Pixel',     accent:'#ffee00' },
+  { id:'neon',      label:'Neon',      accent:'#bb00ff' },
+  { id:'hologram',  label:'Holo',      accent:'#00ffee' },
+  { id:'dreamy',    label:'Dreamy',    accent:'#88ddff' },
+  { id:'duotone',   label:'Duotone',   accent:'#ff44aa' },
+  { id:'infrared',  label:'Infra',     accent:'#ff4444' },
+  { id:'xray',      label:'X-Ray',     accent:'#aaddff' },
+];
+
+// ─── State ─────────────────────────────────────────────────────────────────────
+const MODE = { IDLE:0, DRAWING:1, MOVING:2, TWO_HAND_RESIZE:3 };
+let mode = MODE.IDLE;
+
+let zones     = [];
+let zoneIdCtr = 0;
+let dashOff   = 0;
+
+// drawing
+let drawAnchor  = null;
+let drawCurrent = null;
+
+// moving
+let movingZone = null;
+let moveOff    = null;
+
+// two-hand resize
+let twoHandResize = null; // { zone, initDist, initW, initH, initCx, initCy }
+
+// delete dwell
+let dwellDelZone = null;
+let dwellDelT    = 0;
+
+// double-pinch detection
+let lastPinchRelease = null; // { time, zoneId }
+const DOUBLE_PINCH_MS = 380;
+
+// hand A (primary — draw/move)
+let lmA      = null;
+let handPtA  = null;
+let pinchA   = false;
+let wasPinchA = false;
+
+// hand B (secondary — resize assist)
+let lmB      = null;
+let handPtB  = null;
+let pinchB   = false;
+let wasPinchB = false;
+
+// canvas / video
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const video  = document.getElementById('v');
+let srcCv, srcCtx;
+
+// ─── Boot ──────────────────────────────────────────────────────────────────────
+async function startApp() {
+  document.getElementById('boot').style.display = 'none';
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video:{ facingMode:'user', width:{ideal:1280}, height:{ideal:720} }
+  });
+  video.srcObject = stream;
+  await video.play();
+  srcCv = document.createElement('canvas');
+  srcCv.width  = video.videoWidth;
+  srcCv.height = video.videoHeight;
+  srcCtx = srcCv.getContext('2d', { willReadFrequently:true });
+  onResize();
+  window.addEventListener('resize', onResize);
+  requestAnimationFrame(tick);
+  initHands();
+}
+function onResize() { canvas.width = window.innerWidth; canvas.height = window.innerHeight; }
+
+// ─── Main loop ─────────────────────────────────────────────────────────────────
+function tick() {
+  requestAnimationFrame(tick);
+  if (!srcCv || !video.videoWidth) return;
+
+  const W = canvas.width, H = canvas.height;
+
+  // Capture mirrored frame into srcCv
+  srcCtx.save();
+  srcCtx.scale(-1,1);
+  srcCtx.drawImage(video, -srcCv.width, 0, srcCv.width, srcCv.height);
+  srcCtx.restore();
+
+  // 1 — Background camera feed
+  ctx.clearRect(0,0,W,H);
+  ctx.drawImage(srcCv,0,0,W,H);
+
+  // 2 — Process hand logic first (updates zone positions)
+  processHands(W,H);
+
+  // 3 — Filter zones (lens effect)
+  const sx = srcCv.width/W, sy = srcCv.height/H;
+  zones.forEach(z => drawZone(z, sx, sy));
+
+  // 4 — Drawing preview
+  if (mode===MODE.DRAWING && drawAnchor && drawCurrent) drawPreview();
+
+  // 5 — (picker removed — filters assigned randomly)
+
+  // 6 — Hand skeletons + cursor (always on top)
+  if (lmA) drawHand(lmA, W, H, false);
+  if (lmB) drawHand(lmB, W, H, true);
+  if (lmA && lmB) drawTwoHandBridge(W, H);
+
+  dashOff = (dashOff - 0.35) % 20;
+  wasPinchA = pinchA;
+  wasPinchB = pinchB;
+}
+
+// ─── Hand logic ────────────────────────────────────────────────────────────────
+function processHands(W,H) {
+  // ── Two-hand stretch resize ──
+  if (pinchA && pinchB && handPtA && handPtB) {
+    const dist = Math.hypot(handPtA.x-handPtB.x, handPtA.y-handPtB.y);
+    if (mode !== MODE.TWO_HAND_RESIZE) {
+      // Enter resize: find zone nearest to midpoint of both hands
+      const mx=(handPtA.x+handPtB.x)/2, my=(handPtA.y+handPtB.y)/2;
+      const target = zones.find(z=>inside(mx,my,z)) || [...zones].reverse().find(z=>inside(handPtA.x,handPtA.y,z));
+      if (target) {
+        mode = MODE.TWO_HAND_RESIZE;
+        twoHandResize = { zone:target, initDist:dist, initW:target.w, initH:target.h, initCx:target.x+target.w/2, initCy:target.y+target.h/2 };
+      }
+    } else if (twoHandResize) {
+      const scale = dist / twoHandResize.initDist;
+      const z = twoHandResize.zone;
+      z.w = Math.max(80, twoHandResize.initW * scale);
+      z.h = Math.max(60, twoHandResize.initH * scale);
+      // keep centered on midpoint of both hands
+      const mx=(handPtA.x+handPtB.x)/2, my=(handPtA.y+handPtB.y)/2;
+      z.x = mx - z.w/2; z.y = my - z.h/2;
+    }
+    return; // don't run single-hand logic while two-hand is active
+  }
+
+  // Exit two-hand resize if a hand lifted
+  if (mode === MODE.TWO_HAND_RESIZE) { mode=MODE.IDLE; twoHandResize=null; }
+
+  // ── Single-hand (primary = hand A) ──
+  if (!handPtA) return;
+  const {x,y} = handPtA;
+
+  // Pinch start
+  if (pinchA && !wasPinchA) {
+    if (mode===MODE.IDLE) {
+      const hit = [...zones].reverse().find(z=>inside(x,y,z));
+      if (hit) {
+        // Check double-pinch
+        if (lastPinchRelease && lastPinchRelease.zoneId===hit.id && performance.now()-lastPinchRelease.time < DOUBLE_PINCH_MS) {
+          cycleFilter(hit);
+          lastPinchRelease = null;
+          return;
+        }
+        mode = MODE.MOVING;
+        movingZone = hit;
+        moveOff = { dx:x-hit.x, dy:y-hit.y };
+      } else {
+        mode = MODE.DRAWING;
+        drawAnchor  = {x,y};
+        drawCurrent = {x,y};
+      }
+    }
+  }
+
+  // While pinching
+  if (pinchA) {
+    if (mode===MODE.DRAWING) drawCurrent = {x,y};
+    if (mode===MODE.MOVING && movingZone) {
+      movingZone.x = x - moveOff.dx;
+      movingZone.y = y - moveOff.dy;
+    }
+  }
+
+  // Pinch released
+  if (!pinchA && wasPinchA) {
+    if (mode===MODE.DRAWING && drawAnchor && drawCurrent) {
+      const bx=Math.min(drawAnchor.x,drawCurrent.x), by=Math.min(drawAnchor.y,drawCurrent.y);
+      const bw=Math.abs(drawCurrent.x-drawAnchor.x), bh=Math.abs(drawCurrent.y-drawAnchor.y);
+      if (bw>MIN_BOX_SIZE && bh>MIN_BOX_SIZE) addZone(bx,by,bw,bh);
+      drawAnchor=null; drawCurrent=null;
+      if (mode===MODE.DRAWING) mode=MODE.IDLE;
+    }
+    if (mode===MODE.MOVING && movingZone) {
+      lastPinchRelease = { time:performance.now(), zoneId:movingZone.id };
+      mode=MODE.IDLE; movingZone=null;
+    }
+  }
+
+  // Dwell: delete handle
+  const delHit = zones.find(z=>inDelHandle(x,y,z));
+  if (delHit) {
+    if (dwellDelZone!==delHit) { dwellDelZone=delHit; dwellDelT=performance.now(); }
+    if (performance.now()-dwellDelT >= DWELL_DELETE) { removeZone(dwellDelZone.id); dwellDelZone=null; }
+  } else dwellDelZone=null;
+}
+
+function inside(x,y,r) { return x>=r.x && x<=r.x+r.w && y>=r.y && y<=r.y+r.h; }
+function inDelHandle(x,y,z) { return Math.hypot(x-(z.x+z.w-14), y-(z.y+14)) < 14; }
+
+// ─── Zones ─────────────────────────────────────────────────────────────────────
+function addZone(x,y,w,h) {
+  const nonOriginal = FILTERS.filter(f=>f.id!=='original');
+  const f = nonOriginal[Math.floor(Math.random()*nonOriginal.length)];
+  const z = { id:++zoneIdCtr, x,y,w,h, filterId:f.id, accent:f.accent, born:performance.now() };
+  zones.push(z); return z;
+}
+function removeZone(id) { zones = zones.filter(z=>z.id!==id); }
+function cycleFilter(z) {
+  const idx = FILTERS.findIndex(f=>f.id===z.filterId);
+  const next = FILTERS[(idx+1) % FILTERS.length];
+  z.filterId=next.id; z.accent=next.accent;
+  z.born=performance.now(); // re-trigger pop animation as feedback
+}
+
+// ─── Draw: zone ────────────────────────────────────────────────────────────────
+function drawZone(z, scaleX, scaleY) {
+  const age = performance.now()-z.born;
+  const pop = age<300 ? easeOutBack(age/300) : 1;
+  const cx=z.x+z.w/2, cy=z.y+z.h/2;
+
+  ctx.save();
+  ctx.translate(cx,cy); ctx.scale(pop,pop); ctx.translate(-cx,-cy);
+
+  // Clip & draw filtered region
+  ctx.save();
+  rrect(ctx,z.x,z.y,z.w,z.h,14); ctx.clip();
+  if (z.filterId && z.filterId!=='original') {
+    const sx=Math.max(0,Math.round(z.x*scaleX)), sy=Math.max(0,Math.round(z.y*scaleY));
+    const sw=Math.min(srcCv.width-sx,Math.round(z.w*scaleX)), sh=Math.min(srcCv.height-sy,Math.round(z.h*scaleY));
+    if (sw>0&&sh>0) {
+      const imgD = srcCtx.getImageData(sx,sy,sw,sh);
+      FILTER_FNS[z.filterId]?.(imgD);
+      const tmp=new OffscreenCanvas(sw,sh);
+      tmp.getContext('2d').putImageData(imgD,0,0);
+      ctx.drawImage(tmp,z.x,z.y,z.w,z.h);
+    }
+  }
+  ctx.restore();
+
+  // Glow border
+  const accent = z.accent;
+  for (let i=3;i>=0;i--) {
+    ctx.save();
+    rrect(ctx,z.x,z.y,z.w,z.h,14);
+    ctx.strokeStyle=accent;
+    ctx.lineWidth=1.5+i*2;
+    ctx.globalAlpha=0.05*(4-i);
+    ctx.stroke();
+    ctx.restore();
+  }
+  ctx.save();
+  rrect(ctx,z.x,z.y,z.w,z.h,14);
+  ctx.strokeStyle=accent;
+  ctx.lineWidth=1.5; ctx.globalAlpha=0.8;
+  ctx.shadowColor=accent; ctx.shadowBlur=8;
+  ctx.stroke();
+  ctx.restore();
+
+  // Label
+  const f=FILTERS.find(f=>f.id===z.filterId);
+  ctx.save();
+  ctx.font='700 10px -apple-system,monospace';
+  ctx.fillStyle=accent; ctx.globalAlpha=0.9;
+  ctx.shadowColor=accent; ctx.shadowBlur=10;
+  ctx.fillText((f?.label||'').toUpperCase(), z.x+10, z.y+z.h-10);
+  ctx.restore();
+
+  // Delete handle
+  const hx=z.x+z.w-14, hy=z.y+14;
+  const isDel = dwellDelZone?.id===z.id;
+  const delProg = isDel ? Math.min(1,(performance.now()-dwellDelT)/DWELL_DELETE) : 0;
+  ctx.save();
+  ctx.beginPath(); ctx.arc(hx,hy,11,0,Math.PI*2);
+  ctx.fillStyle='rgba(0,0,0,0.55)'; ctx.fill();
+  if (isDel && delProg>0) {
+    ctx.beginPath();
+    ctx.arc(hx,hy,11,-Math.PI/2,-Math.PI/2+Math.PI*2*delProg);
+    ctx.strokeStyle='rgba(255,80,80,0.95)'; ctx.lineWidth=2.5;
+    ctx.shadowColor='#ff4444'; ctx.shadowBlur=10;
+    ctx.stroke();
+  }
+  ctx.strokeStyle='rgba(255,100,100,0.55)'; ctx.lineWidth=1.5; ctx.shadowBlur=0;
+  ctx.beginPath();
+  ctx.moveTo(hx-4,hy-4); ctx.lineTo(hx+4,hy+4);
+  ctx.moveTo(hx+4,hy-4); ctx.lineTo(hx-4,hy+4);
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.restore(); // pop-in transform
+}
+
+// ─── Draw: preview rect ────────────────────────────────────────────────────────
+function drawPreview() {
+  const x=Math.min(drawAnchor.x,drawCurrent.x), y=Math.min(drawAnchor.y,drawCurrent.y);
+  const w=Math.abs(drawCurrent.x-drawAnchor.x), h=Math.abs(drawCurrent.y-drawAnchor.y);
+  if (w<2||h<2) return;
+  ctx.save();
+  ctx.strokeStyle='rgba(255,255,255,0.8)';
+  ctx.lineWidth=1.5; ctx.setLineDash([7,4]); ctx.lineDashOffset=dashOff;
+  ctx.shadowColor='rgba(255,255,255,0.35)'; ctx.shadowBlur=8;
+  rrect(ctx,x,y,w,h,10); ctx.stroke();
+  // corner marks
+  ctx.setLineDash([]); ctx.shadowBlur=12;
+  [[x,y],[x+w,y],[x,y+h],[x+w,y+h]].forEach(([cx,cy])=>{
+    ctx.beginPath(); ctx.arc(cx,cy,4,0,Math.PI*2);
+    ctx.fillStyle='#fff'; ctx.fill();
+  });
+  // size label
+  if (w>90 && h>40) {
+    ctx.font='600 11px -apple-system'; ctx.fillStyle='rgba(255,255,255,0.55)'; ctx.shadowBlur=0;
+    const lbl=`${Math.round(w)} × ${Math.round(h)}`;
+    ctx.fillText(lbl, x+w/2-ctx.measureText(lbl).width/2, y+h/2+4);
+  }
+  ctx.restore();
+}
+
+// ─── Draw: picker ──────────────────────────────────────────────────────────────
+function drawPicker() {
+  if (!chips.length) return;
+  const {px,py,pw,ph}=chips[0];
+  // Panel bg
+  ctx.save();
+  ctx.globalAlpha=0.92;
+  rrect(ctx,px,py,pw,ph,18);
+  ctx.fillStyle='rgba(6,6,14,0.94)'; ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,0.09)'; ctx.lineWidth=1; ctx.stroke();
+  ctx.restore();
+  // Header label
+  ctx.save();
+  ctx.font='700 9px -apple-system'; ctx.fillStyle='rgba(255,255,255,0.3)';
+  ctx.fillText('CHOOSE FILTER', px+14, py-7);
+  ctx.restore();
+  // Chips
+  chips.forEach(ch => {
+    const isHov = dwellChip===ch;
+    const prog  = isHov ? Math.min(1,(performance.now()-dwellChipT)/DWELL_SELECT) : 0;
+    const accent = ch.f.accent;
+    ctx.save();
+    // bg
+    rrect(ctx,ch.x,ch.y,ch.w,ch.h,8);
+    ctx.fillStyle = isHov ? accent+'20' : 'rgba(255,255,255,0.05)'; ctx.fill();
+    // dwell fill
+    if (isHov && prog>0) {
+      ctx.save(); ctx.clip();
+      ctx.fillStyle=accent+'35';
+      ctx.fillRect(ch.x,ch.y,ch.w*prog,ch.h);
+      ctx.restore();
+    }
+    // border
+    rrect(ctx,ch.x,ch.y,ch.w,ch.h,8);
+    ctx.strokeStyle=isHov ? accent : 'rgba(255,255,255,0.1)';
+    ctx.lineWidth=isHov?1.5:1;
+    if (isHov) { ctx.shadowColor=accent; ctx.shadowBlur=8; }
+    ctx.stroke();
+    // dot
+    ctx.beginPath(); ctx.arc(ch.x+10,ch.y+ch.h/2,3.5,0,Math.PI*2);
+    ctx.fillStyle=accent; ctx.shadowColor=accent; ctx.shadowBlur=isHov?12:4;
+    ctx.fill();
+    // label
+    ctx.font=`${isHov?'700':'600'} 10px -apple-system`;
+    ctx.fillStyle=isHov?accent:'rgba(255,255,255,0.65)';
+    ctx.shadowBlur=0;
+    ctx.fillText(ch.f.label, ch.x+20, ch.y+ch.h/2+4);
+    ctx.restore();
+  });
+}
+
+// ─── Draw: two-hand bridge ─────────────────────────────────────────────────────
+function drawTwoHandBridge(W,H) {
+  const a = { x:(1-lmA[8].x)*W, y:lmA[8].y*H };
+  const b = { x:(1-lmB[8].x)*W, y:lmB[8].y*H };
+  const isResizing = mode===MODE.TWO_HAND_RESIZE;
+  ctx.save();
+  ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y);
+  ctx.strokeStyle = isResizing ? 'rgba(255,200,0,0.7)' : 'rgba(255,255,255,0.25)';
+  ctx.lineWidth = isResizing ? 2 : 1;
+  ctx.setLineDash([5,5]);
+  ctx.shadowColor = isResizing ? '#ffc800' : '#fff';
+  ctx.shadowBlur = isResizing ? 14 : 4;
+  ctx.stroke();
+  ctx.setLineDash([]);
+  // midpoint dot
+  const mx=(a.x+b.x)/2, my=(a.y+b.y)/2;
+  ctx.beginPath(); ctx.arc(mx,my,4,0,Math.PI*2);
+  ctx.fillStyle = isResizing ? '#ffc800' : 'rgba(255,255,255,0.4)';
+  ctx.shadowBlur=10; ctx.fill();
+  ctx.restore();
+}
+
+// ─── Draw: hand skeleton ───────────────────────────────────────────────────────
+function drawHand(lm, W, H, isSecondary) {
+  const pts = lm.map(l=>({ x:(1-l.x)*W, y:l.y*H }));
+  const isPinching = isSecondary ? pinchB : pinchA;
+  ctx.save(); ctx.lineCap='round';
+
+  const lineColor = isSecondary ? 'rgba(255,180,0,0.45)' : 'rgba(0,200,255,0.45)';
+  const glowColor = isSecondary ? '#ffb400' : '#00c8ff';
+  const tipColor  = isSecondary ? '#ffb400' : '#ffffff';
+
+  // Skeleton lines
+  HAND_CONNECTIONS.forEach(([a,b]) => {
+    ctx.beginPath(); ctx.moveTo(pts[a].x,pts[a].y); ctx.lineTo(pts[b].x,pts[b].y);
+    ctx.strokeStyle=lineColor; ctx.lineWidth=isPinching?2:1.5;
+    ctx.shadowColor=glowColor; ctx.shadowBlur=5; ctx.stroke();
+  });
+
+  // Pinch bridge
+  if (isPinching) {
+    ctx.beginPath(); ctx.moveTo(pts[4].x,pts[4].y); ctx.lineTo(pts[8].x,pts[8].y);
+    ctx.strokeStyle='rgba(0,255,170,0.95)'; ctx.lineWidth=2;
+    ctx.shadowColor='#00ffaa'; ctx.shadowBlur=16; ctx.stroke();
+    const mx=(pts[4].x+pts[8].x)/2, my=(pts[4].y+pts[8].y)/2;
+    ctx.beginPath(); ctx.arc(mx,my,5,0,Math.PI*2);
+    ctx.fillStyle='#00ffaa'; ctx.shadowBlur=22; ctx.fill();
+  }
+
+  // Joints
+  pts.forEach((p,i) => {
+    const isTip=TIPS.has(i), isPalm=i===0;
+    const r=isTip?4:(isPalm?4.5:2.5);
+    ctx.beginPath(); ctx.arc(p.x,p.y,r,0,Math.PI*2);
+    ctx.fillStyle=isTip?tipColor+'f0':'rgba(0,200,255,0.8)';
+    ctx.shadowColor=isTip?glowColor:glowColor; ctx.shadowBlur=isTip?12:5;
+    ctx.fill();
+  });
+  ctx.restore();
+
+  // Index tip cursor ring
+  const tip=pts[8];
+  ctx.save(); ctx.beginPath();
+  ctx.arc(tip.x,tip.y,isPinching?8:16,0,Math.PI*2);
+  ctx.strokeStyle=isPinching?'rgba(0,255,170,0.9)':isSecondary?'rgba(255,180,0,0.5)':'rgba(255,255,255,0.45)';
+  ctx.lineWidth=isPinching?2:1.5;
+  ctx.shadowColor=isPinching?'#00ffaa':glowColor; ctx.shadowBlur=isPinching?16:6;
+  ctx.stroke();
+  ctx.restore();
+}
+
+// ─── MediaPipe Hands ──────────────────────────────────────────────────────────
+function initHands() {
+  const hands = new Hands({ locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}` });
+  hands.setOptions({ maxNumHands:2, modelComplexity:1, minDetectionConfidence:.78, minTrackingConfidence:.6 });
+  hands.onResults(res => {
+    const W=canvas.width, H=canvas.height;
+    const all = res.multiHandLandmarks || [];
+
+    // Assign hands: sort by x position so left hand = A, right hand = B consistently
+    const sorted = all.slice().sort((a,b) => a[0].x - b[0].x);
+
+    if (sorted[0]) {
+      lmA = sorted[0];
+      const tip=lmA[8], thumb=lmA[4];
+      handPtA = { x:(1-tip.x)*W, y:tip.y*H };
+      pinchA = Math.hypot(thumb.x-tip.x, thumb.y-tip.y) < PINCH_THRESH;
+    } else {
+      lmA=null; handPtA=null; pinchA=false;
+      if (mode===MODE.DRAWING) { drawAnchor=null; drawCurrent=null; mode=MODE.IDLE; }
+      if (mode===MODE.MOVING)  { movingZone=null; mode=MODE.IDLE; }
+    }
+
+    if (sorted[1]) {
+      lmB = sorted[1];
+      const tip=lmB[8], thumb=lmB[4];
+      handPtB = { x:(1-tip.x)*W, y:tip.y*H };
+      pinchB = Math.hypot(thumb.x-tip.x, thumb.y-tip.y) < PINCH_THRESH;
+    } else {
+      lmB=null; handPtB=null; pinchB=false;
+      if (mode===MODE.TWO_HAND_RESIZE) { mode=MODE.IDLE; twoHandResize=null; }
+    }
+  });
+  const cam = new Camera(video, {
+    onFrame: async()=>{ await hands.send({image:video}); },
+    width:1280, height:720
+  });
+  cam.start();
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+function rrect(ctx,x,y,w,h,r) {
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.arcTo(x+w,y,x+w,y+r,r);
+  ctx.lineTo(x+w,y+h-r); ctx.arcTo(x+w,y+h,x+w-r,y+h,r);
+  ctx.lineTo(x+r,y+h); ctx.arcTo(x,y+h,x,y+h-r,r);
+  ctx.lineTo(x,y+r); ctx.arcTo(x,y,x+r,y,r);
+  ctx.closePath();
+}
+function easeOutBack(t) {
+  const c=1.70158;
+  return 1+(c+1)*Math.pow(t-1,3)+c*Math.pow(t-1,2);
+}
+function clamp(v){return v<0?0:v>255?255:v}
+
+// ─── Filter Functions ─────────────────────────────────────────────────────────
+const FILTER_FNS = {
+
+  cyberpunk(img) {
+    const d=img.data;
+    for (let i=0;i<d.length;i+=4) {
+      const l=.299*d[i]+.587*d[i+1]+.114*d[i+2], k=(l-128)*1.9+128;
+      d[i]=clamp(k+50); d[i+1]=clamp(k*.55+d[i+2]*.55); d[i+2]=clamp(k+d[i+2]*.7+50);
+    }
+  },
+
+  vaporwave(img) {
+    const d=img.data;
+    for (let i=0;i<d.length;i+=4) {
+      d[i]=clamp(d[i]*1.1+70); d[i+1]=clamp(d[i+1]*.45+15); d[i+2]=clamp(d[i+2]*1.35+90);
+    }
+  },
+
+  noir(img) {
+    const d=img.data;
+    for (let i=0;i<d.length;i+=4) {
+      const v=clamp((.299*d[i]+.587*d[i+1]+.114*d[i+2]-128)*1.7+128);
+      d[i]=d[i+1]=d[i+2]=v;
+    }
+  },
+
+  retro(img) {
+    const d=img.data,w=img.width;
+    for (let i=0;i<d.length;i+=4) {
+      d[i]=clamp(d[i]*1.25+25); d[i+1]=clamp(d[i+1]*.9); d[i+2]=clamp(d[i+2]*.6);
+      const g=(Math.random()-.5)*30; d[i]=clamp(d[i]+g); d[i+1]=clamp(d[i+1]+g); d[i+2]=clamp(d[i+2]+g);
+    }
+    for (let y=0;y<img.height;y+=3) for (let x=0;x<w;x++) { const i=(y*w+x)*4; d[i]*=.68;d[i+1]*=.68;d[i+2]*=.68; }
+  },
+
+  sketch(img) {
+    const d=img.data,w=img.width,h=img.height,g=new Float32Array(w*h);
+    for (let i=0;i<d.length;i+=4) g[i/4]=.299*d[i]+.587*d[i+1]+.114*d[i+2];
+    for (let y=1;y<h-1;y++) for (let x=1;x<w-1;x++) {
+      const gx=-g[(y-1)*w+x-1]+g[(y-1)*w+x+1]-2*g[y*w+x-1]+2*g[y*w+x+1]-g[(y+1)*w+x-1]+g[(y+1)*w+x+1];
+      const gy=-g[(y-1)*w+x-1]-2*g[(y-1)*w+x]-g[(y-1)*w+x+1]+g[(y+1)*w+x-1]+2*g[(y+1)*w+x]+g[(y+1)*w+x+1];
+      const v=clamp(255-Math.sqrt(gx*gx+gy*gy)*1.2);
+      const i=(y*w+x)*4; d[i]=d[i+1]=d[i+2]=v;
+    }
+  },
+
+  matrix(img) {
+    const d=img.data,w=img.width;
+    for (let i=0;i<d.length;i+=4) { const l=.299*d[i]+.587*d[i+1]+.114*d[i+2]; d[i]=0;d[i+1]=clamp(l*1.5);d[i+2]=0; }
+    for (let y=0;y<img.height;y+=2) for (let x=0;x<w;x++) { const i=(y*w+x)*4; d[i+1]=clamp(d[i+1]*.65); }
+  },
+
+  sepia(img) {
+    const d=img.data;
+    for (let i=0;i<d.length;i+=4) {
+      const r=d[i],g=d[i+1],b=d[i+2];
+      d[i]=clamp(r*.393+g*.769+b*.189); d[i+1]=clamp(r*.349+g*.686+b*.168); d[i+2]=clamp(r*.272+g*.534+b*.131);
+    }
+  },
+
+  glitch(img) {
+    const d=img.data,w=img.width,cp=new Uint8ClampedArray(d),sh=(Math.random()*28+8)|0;
+    for (let i=0;i<d.length;i+=4) { const x=(i/4)%w,ni=i-x*4+((x+sh)%w)*4; d[i]=cp[ni]; d[i+2]=cp[Math.max(0,ni-sh*8)]; }
+  },
+
+  thermal(img) {
+    const d=img.data;
+    for (let i=0;i<d.length;i+=4) {
+      const t=(.299*d[i]+.587*d[i+1]+.114*d[i+2])/255;
+      let r,g,b;
+      if (t<.25)      { r=0;                       g=0;                            b=clamp(t/.25*255); }
+      else if (t<.5)  { r=0;                       g=clamp((t-.25)/.25*255);       b=255; }
+      else if (t<.65) { r=0;                       g=255;                          b=clamp(255-(t-.5)/.15*255); }
+      else if (t<.8)  { r=clamp((t-.65)/.15*255); g=255;                          b=0; }
+      else if (t<.92) { r=255;                     g=clamp(255-(t-.8)/.12*255);    b=0; }
+      else            { r=255;                     g=clamp((t-.92)/.08*255);       b=clamp((t-.92)/.08*255); }
+      d[i]=r; d[i+1]=g; d[i+2]=b;
+    }
+  },
+
+  pixelate(img) {
+    const d=img.data,w=img.width,h=img.height,N=12;
+    for (let y=0;y<h;y+=N) for (let x=0;x<w;x+=N) {
+      const cx=Math.min(x+(N/2|0),w-1), cy=Math.min(y+(N/2|0),h-1), si=(cy*w+cx)*4;
+      const r=d[si],g=d[si+1],b=d[si+2];
+      for (let dy=0;dy<N&&y+dy<h;dy++) for (let dx=0;dx<N&&x+dx<w;dx++) {
+        const i=((y+dy)*w+(x+dx))*4; d[i]=r;d[i+1]=g;d[i+2]=b;
+      }
+    }
+  },
+
+  neon(img) {
+    const d=img.data;
+    for (let i=0;i<d.length;i+=4) {
+      const l=.299*d[i]+.587*d[i+1]+.114*d[i+2],gw=Math.max(0,l-90)*3.2;
+      d[i]=clamp(gw*.5+d[i+2]*.6); d[i+1]=clamp(gw*.15+d[i]*.15); d[i+2]=clamp(gw+d[i]*.5);
+    }
+  },
+
+  hologram(img) {
+    const d=img.data,w=img.width,h=img.height,g=new Float32Array(w*h);
+    for (let i=0;i<d.length;i+=4) g[i/4]=.299*d[i]+.587*d[i+1]+.114*d[i+2];
+    for (let y=1;y<h-1;y++) for (let x=1;x<w-1;x++) {
+      const gx=-g[(y-1)*w+x-1]+g[(y-1)*w+x+1]-2*g[y*w+x-1]+2*g[y*w+x+1]-g[(y+1)*w+x-1]+g[(y+1)*w+x+1];
+      const gy=-g[(y-1)*w+x-1]-2*g[(y-1)*w+x]-g[(y-1)*w+x+1]+g[(y+1)*w+x-1]+2*g[(y+1)*w+x]+g[(y+1)*w+x+1];
+      const e=Math.min(255,Math.sqrt(gx*gx+gy*gy)*2.2);
+      const base=g[y*w+x]*.08, i2=(y*w+x)*4;
+      d[i2]=clamp(e*.25+base); d[i2+1]=clamp(e*.9+base); d[i2+2]=clamp(e+base);
+    }
+    for (let y=0;y<h;y+=3) for (let x=0;x<w;x++) { const i=(y*w+x)*4; d[i]*=.45;d[i+1]*=.45;d[i+2]*=.45; }
+  },
+
+  dreamy(img) {
+    const d=img.data,w=img.width,cp=new Uint8ClampedArray(d),r=4;
+    for (let i=0;i<d.length;i+=4) {
+      let rv=0,gv=0,bv=0,n=0; const x=(i/4)%w;
+      for (let dx=-r;dx<=r;dx++) { const nx=x+dx; if(nx<0||nx>=w) continue; const ni=i-x*4+nx*4; rv+=cp[ni];gv+=cp[ni+1];bv+=cp[ni+2];n++; }
+      d[i]=clamp(rv/n*.88+48); d[i+1]=clamp(gv/n*.88+55); d[i+2]=clamp(bv/n*.88+75);
+    }
+  },
+
+  duotone(img) {
+    const d=img.data,s=[26,0,51],h=[255,68,170];
+    for (let i=0;i<d.length;i+=4) {
+      const t=(.299*d[i]+.587*d[i+1]+.114*d[i+2])/255;
+      d[i]=clamp(s[0]+(h[0]-s[0])*t); d[i+1]=clamp(s[1]+(h[1]-s[1])*t); d[i+2]=clamp(s[2]+(h[2]-s[2])*t);
+    }
+  },
+
+  infrared(img) {
+    const d=img.data;
+    for (let i=0;i<d.length;i+=4) {
+      const heat=.299*d[i]+.587*d[i+1]+.114*d[i+2];
+      d[i]=clamp(255-d[i+2]); d[i+1]=clamp(255-d[i+1]*.7); d[i+2]=clamp(heat*.35);
+    }
+  },
+
+  xray(img) {
+    const d=img.data,w=img.width,h=img.height,g=new Float32Array(w*h);
+    // Invert + high-contrast grayscale base
+    for (let i=0;i<d.length;i+=4) {
+      const lum=.299*d[i]+.587*d[i+1]+.114*d[i+2];
+      g[i/4]=clamp(255-lum);
+    }
+    // Sobel edges to add bone-like detail
+    for (let y=1;y<h-1;y++) for (let x=1;x<w-1;x++) {
+      const gx=-g[(y-1)*w+x-1]+g[(y-1)*w+x+1]-2*g[y*w+x-1]+2*g[y*w+x+1]-g[(y+1)*w+x-1]+g[(y+1)*w+x+1];
+      const gy=-g[(y-1)*w+x-1]-2*g[(y-1)*w+x]-g[(y-1)*w+x+1]+g[(y+1)*w+x-1]+2*g[(y+1)*w+x]+g[(y+1)*w+x+1];
+      const edge=Math.min(80,Math.sqrt(gx*gx+gy*gy)*.6);
+      const base=g[y*w+x];
+      const v=clamp(base+edge);
+      const i=(y*w+x)*4;
+      // Blue-white tint like a real X-ray lightbox
+      d[i]  =clamp(v*.75);
+      d[i+1]=clamp(v*.88);
+      d[i+2]=clamp(v*1.1+15);
+    }
+  },
+};
+</script>
+</body>
+</html>
