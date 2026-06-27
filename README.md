@@ -6,7 +6,7 @@ Draw filter zones directly on your live camera feed using hand gestures. Each zo
 
 ## Demo
 
-> **[Live Demo →](https://your-username.github.io/multi-filter-cam)**  
+> **[Live Demo →](https://abi2707.github.io/multi-filter-cam)**  
 > Requires camera access. Best in Chrome/Edge on desktop.
 
 ---
@@ -75,4 +75,4 @@ Or just open `index.html` directly in Chrome (camera permissions required).
 
 1. Push to GitHub
 2. Go to **Settings → Pages → Source: main branch / root**
-3. Done — live at `https://your-username.github.io/multi-filter-cam`
+3. Done — live at `https://abi2707.github.io/multi-filter-cam`
